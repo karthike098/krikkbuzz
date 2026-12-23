@@ -13,7 +13,6 @@ import { addUserPoints, getMatchLeaderboard } from './leaderboard.ts';
 import {
   broadcastToMatch,
   getActiveViewerCount,
-  getTotalActiveViewers,
   mapBallRow,
 } from './realtime.ts';
 import type { BallRecord, PredictionBucket } from '../shared/types.ts';
@@ -27,7 +26,6 @@ export interface CustomBallInput {
 }
 
 const matchLocks = new Map<string, Promise<unknown>>();
-const completedTickCount = new Map<string, number>();
 let demoTimer: NodeJS.Timeout | null = null;
 let seededOnce = false;
 let seedingPromise: Promise<void> | null = null;
@@ -125,13 +123,19 @@ function getNextBowler(bowlingTeam: string, overNumber: number, currentBowler: s
   return squad.bowlers[(overNumber + 1) % squad.bowlers.length] || currentBowler;
 }
 
-async function settleOverPredictions(matchId: string, innings: number, overNumber: number) {
+async function settleOverPredictions(
+  matchId: string,
+  cycle: number,
+  innings: number,
+  overNumber: number,
+) {
   const pending = await db
     .select()
     .from(predictions)
     .where(
       and(
         eq(predictions.matchId, matchId),
+        eq(predictions.cycle, cycle),
         eq(predictions.innings, innings),
         eq(predictions.overNumber, overNumber),
         eq(predictions.status, 'pending'),
@@ -146,6 +150,7 @@ async function settleOverPredictions(matchId: string, innings: number, overNumbe
     .where(
       and(
         eq(balls.matchId, matchId),
+        eq(balls.cycle, cycle),
         eq(balls.innings, innings),
         eq(balls.overNumber, overNumber),
       ),
@@ -211,12 +216,8 @@ export async function generateBall(
 
     if (matchRow.status === 'completed') {
       if (matchId === 'demo' && matchRow.simulatorActive) {
-        const count = (completedTickCount.get(matchId) ?? 0) + 1;
-        completedTickCount.set(matchId, count);
-        if (count >= 3) {
-          completedTickCount.delete(matchId);
-          await resetMatchUnlocked(matchId, true);
-        }
+        await resetMatchUnlocked(matchId, true);
+        return null;
       }
       return null;
     }
@@ -236,7 +237,13 @@ export async function generateBall(
     const existingInningsBalls = await db
       .select({ batter: balls.batter, dismissedPlayer: balls.dismissedPlayer })
       .from(balls)
-      .where(and(eq(balls.matchId, matchId), eq(balls.innings, matchRow.currentInnings)));
+      .where(
+        and(
+          eq(balls.matchId, matchId),
+          eq(balls.cycle, matchRow.cycle),
+          eq(balls.innings, matchRow.currentInnings),
+        ),
+      );
 
     const usedBatters = new Set<string>([matchRow.striker, matchRow.nonStriker]);
     for (const row of existingInningsBalls) {
@@ -259,6 +266,7 @@ export async function generateBall(
       .values({
         matchId,
         seq: nextSeq,
+        cycle: matchRow.cycle,
         innings: matchRow.currentInnings,
         overNumber: currentOverNumber,
         ballInOver,
@@ -310,7 +318,11 @@ export async function generateBall(
     }
 
     const overCompleted = isLegal && nextLegalBalls % 6 === 0;
-    if (overCompleted) {
+    if (
+      overCompleted ||
+      nextInnings !== matchRow.currentInnings ||
+      nextStatus === 'completed'
+    ) {
       const tmp = nextStriker;
       nextStriker = nextNonStriker;
       nextNonStriker = tmp;
@@ -385,7 +397,7 @@ export async function generateBall(
       const allBallRows = await db
         .select()
         .from(balls)
-        .where(eq(balls.matchId, matchId))
+        .where(and(eq(balls.matchId, matchId), eq(balls.cycle, updatedMatch.cycle)))
         .orderBy(asc(balls.seq));
       const allBalls = allBallRows.map(mapBallRow);
       const summary = buildMatchSummary(updatedMatch, allBalls, getActiveViewerCount(matchId));
@@ -396,7 +408,12 @@ export async function generateBall(
     }
 
     if (overCompleted) {
-      settleOverPredictions(matchId, matchRow.currentInnings, currentOverNumber).catch((err) => {
+      settleOverPredictions(
+        matchId,
+        matchRow.cycle,
+        matchRow.currentInnings,
+        currentOverNumber,
+      ).catch((err) => {
         console.error('Failed to settle over predictions:', err);
       });
     }
@@ -456,9 +473,6 @@ async function resetMatchUnlocked(matchId: string, keepActive = false) {
     .limit(1);
   if (!matchRow) return null;
 
-  await db.delete(balls).where(eq(balls.matchId, matchId));
-  await db.delete(predictions).where(eq(predictions.matchId, matchId));
-
   const batSquad = getSquad(matchRow.teamA);
   const bowlSquad = getSquad(matchRow.teamB);
 
@@ -476,7 +490,7 @@ async function resetMatchUnlocked(matchId: string, keepActive = false) {
       firstInningsRuns: null,
       firstInningsWickets: null,
       firstInningsLegalBalls: null,
-      lastSeq: 0,
+      cycle: matchRow.cycle + 1,
       striker: batSquad.batters[0],
       nonStriker: batSquad.batters[1],
       bowler: bowlSquad.bowlers[0],
@@ -516,7 +530,7 @@ export async function setSimulatorState(matchId: string, active: boolean) {
   const allBallRows = await db
     .select()
     .from(balls)
-    .where(eq(balls.matchId, matchId))
+    .where(and(eq(balls.matchId, matchId), eq(balls.cycle, updated.cycle)))
     .orderBy(asc(balls.seq));
   const summary = buildMatchSummary(
     updated,
@@ -538,11 +552,12 @@ export async function getMatchDetailById(matchId: string) {
   const allBallRows = await db
     .select()
     .from(balls)
-    .where(eq(balls.matchId, matchId))
+    .where(and(eq(balls.matchId, matchId), eq(balls.cycle, matchRow.cycle)))
     .orderBy(asc(balls.seq));
   const allBalls = allBallRows.map(mapBallRow);
-  const detail = computeMatchDetail(matchRow, allBalls, getActiveViewerCount(matchId));
-  return { detail, allBalls };
+  const currentCycleBalls = allBalls.filter((ball) => ball.cycle === matchRow.cycle);
+  const detail = computeMatchDetail(matchRow, currentCycleBalls, getActiveViewerCount(matchId));
+  return { detail, allBalls: currentCycleBalls };
 }
 
 let isSimulatorTicking = false;
@@ -550,8 +565,7 @@ let isSimulatorTicking = false;
 export function ensureDemoLoopRunning(): void {
   if (demoTimer) return;
   demoTimer = setInterval(async () => {
-    // Skip background DB writes when nobody is connected so idle instances can sleep cleanly.
-    if (getTotalActiveViewers() === 0 || isSimulatorTicking) return;
+    if (isSimulatorTicking) return;
     isSimulatorTicking = true;
     try {
       const activeMatches = await db
@@ -571,7 +585,7 @@ export function ensureDemoLoopRunning(): void {
     } finally {
       isSimulatorTicking = false;
     }
-  }, 3000);
+  }, 2500);
 }
 
 export async function ensureSeeded(): Promise<void> {

@@ -60,7 +60,7 @@ export function ChatPanel({
         `/api/matches/${matchId}/chat`,
         {
           method: 'POST',
-          body: JSON.stringify({ message: text }),
+          body: JSON.stringify({ text }),
         },
         { requireToken: true },
       );

@@ -22,10 +22,13 @@ import type {
 } from './shared/types.ts';
 
 interface WsEnvelope {
-  event: string;
+  type?: undefined;
+  event?: string;
   matchId?: string;
   payload?: Record<string, unknown>;
 }
+
+type WsMessage = WsEnvelope | (BallRecord & { type: 'ball' });
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
@@ -99,6 +102,7 @@ export default function App() {
           balls: BallRecord[];
           myPredictions: PredictionRecord[];
         }>(`/api/matches/${matchId}`);
+        lastSeqRef.current = Math.max(lastSeqRef.current, res.match.lastSeq);
         setSelectedDetail(res.match);
         setMyPredictions(res.myPredictions || []);
         mergeBalls(res.balls || []);
@@ -198,12 +202,19 @@ export default function App() {
 
       ws.onmessage = (evt) => {
         try {
-          const msg = JSON.parse(evt.data as string) as WsEnvelope;
+          const msg = JSON.parse(evt.data as string) as WsMessage;
+          if ('type' in msg && msg.type === 'ball') {
+            const ball: BallRecord = msg;
+            mergeBalls([ball]);
+            void apiFetch<{ match: MatchDetail }>(`/api/matches/${selectedMatchId}`)
+              .then((res) => setSelectedDetail(res.match))
+              .catch(() => undefined);
+            return;
+          }
           const payload = msg.payload || {};
 
           if (msg.event === 'sync:init') {
             const summary = payload['match'] as MatchSummary | undefined;
-            const missed = payload['missedBalls'] as BallRecord[] | undefined;
             const chat = payload['chat'] as ChatMessageRecord[] | undefined;
             if (summary) {
               setMatches((prev) =>
@@ -213,20 +224,8 @@ export default function App() {
                 prev && prev.id === summary.id ? { ...prev, ...summary } : prev,
               );
             }
-            if (missed && missed.length > 0) {
-              mergeBalls(missed);
-            }
             if (chat) {
               setChatMessages(chat);
-            }
-          } else if (msg.event === 'ball:new') {
-            const ball = payload['ball'] as BallRecord | undefined;
-            if (ball) {
-              mergeBalls([ball]);
-              // Refresh scorecard aggregates cleanly in background.
-              void apiFetch<{ match: MatchDetail }>(`/api/matches/${selectedMatchId}`)
-                .then((res) => setSelectedDetail(res.match))
-                .catch(() => undefined);
             }
           } else if (msg.event === 'ball:commentary') {
             const seq = payload['seq'] as number | undefined;
@@ -252,15 +251,20 @@ export default function App() {
             }
           } else if (msg.event === 'match:reset') {
             const summary = payload['match'] as MatchSummary | undefined;
-            lastSeqRef.current = 0;
             setBallsMap(new Map());
-            setMyPredictions([]);
             if (summary) {
               setMatches((prev) =>
                 prev.map((m) => (m.id === summary.id ? summary : m)),
               );
               setSelectedDetail(null);
-              void loadMatchDetail(summary.id, true);
+              void loadMatchDetail(summary.id);
+              void apiFetch<{ predictions: PredictionRecord[] }>(
+                `/api/matches/${summary.id}/predictions/me`,
+                {},
+                { requireToken: true },
+              )
+                .then((res) => setMyPredictions(res.predictions))
+                .catch(() => undefined);
             }
             showToast('Match reset. New innings underway.');
           } else if (msg.event === 'chat:new') {
@@ -345,8 +349,10 @@ export default function App() {
   }, [selectedMatchId, mergeBalls, loadMatchDetail, showToast]);
 
   const orderedBallsDesc = useMemo(() => {
-    return Array.from(ballsMap.values()).sort((a, b) => b.seq - a.seq);
-  }, [ballsMap]);
+    return Array.from(ballsMap.values())
+      .filter((ball) => ball.cycle === selectedDetail?.cycle)
+      .sort((a, b) => b.seq - a.seq);
+  }, [ballsMap, selectedDetail?.cycle]);
 
   const activeMatch: MatchDetail | MatchSummary | null = useMemo(() => {
     if (selectedDetail && selectedDetail.id === selectedMatchId) return selectedDetail;

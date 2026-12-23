@@ -163,10 +163,11 @@ export function buildMatchSummary(
   allBalls: BallRecord[],
   activeViewers: number,
 ): MatchSummary {
-  const inningsBalls = allBalls.filter((b) => b.innings === row.currentInnings);
+  const cycleBalls = allBalls.filter((b) => b.cycle === row.cycle);
+  const inningsBalls = cycleBalls.filter((b) => b.innings === row.currentInnings);
   const currentOverNumber = Math.floor(row.legalBalls / 6);
   const currentOverBalls = inningsBalls.filter((b) => b.overNumber === currentOverNumber);
-  const lastBall = allBalls.length > 0 ? allBalls[allBalls.length - 1] : null;
+  const lastBall = cycleBalls.length > 0 ? cycleBalls[cycleBalls.length - 1] : null;
   const totalBallsAllowed = row.totalOvers * 6;
   const ballsRemaining =
     row.currentInnings === 2 ? Math.max(0, totalBallsAllowed - row.legalBalls) : null;
@@ -211,6 +212,7 @@ export function buildMatchSummary(
     firstInningsOvers:
       row.firstInningsLegalBalls != null ? formatOvers(row.firstInningsLegalBalls) : null,
     lastSeq: row.lastSeq,
+    cycle: row.cycle,
     striker: row.striker,
     nonStriker: row.nonStriker,
     bowler: row.bowler,
@@ -220,7 +222,10 @@ export function buildMatchSummary(
     activeViewers,
     currentOverBalls,
     lastBall,
-    nextPredictableOver: currentOverNumber + 1,
+    nextPredictableOver:
+      inningsBalls.some((ball) => ball.overNumber === currentOverNumber)
+        ? currentOverNumber + 1
+        : currentOverNumber,
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -230,8 +235,9 @@ export function computeMatchDetail(
   allBalls: BallRecord[],
   activeViewers: number,
 ): MatchDetail {
-  const summary = buildMatchSummary(row, allBalls, activeViewers);
-  const inningsBalls = allBalls.filter((b) => b.innings === row.currentInnings);
+  const cycleBalls = allBalls.filter((b) => b.cycle === row.cycle);
+  const summary = buildMatchSummary(row, cycleBalls, activeViewers);
+  const inningsBalls = cycleBalls.filter((b) => b.innings === row.currentInnings);
 
   const batterMap = new Map<string, BatterStat>();
   const bowlerMap = new Map<string, BowlerStat>();
@@ -356,7 +362,7 @@ export function computeMatchDetail(
     .slice(0, 6);
 
   // Top scorer across current innings (or whole match if current innings has none).
-  const allBatters = computeTopStatsAcrossAllBalls(allBalls);
+  const allBatters = computeTopStatsAcrossAllBalls(cycleBalls);
 
   return {
     ...summary,

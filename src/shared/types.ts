@@ -15,6 +15,7 @@ export interface BallRecord {
   id: number;
   matchId: string;
   seq: number;
+  cycle: number;
   innings: number;
   overNumber: number; // 0-indexed
   ballInOver: number;
@@ -92,6 +93,7 @@ export interface MatchSummary {
   firstInningsWickets: number | null;
   firstInningsOvers: string | null;
   lastSeq: number;
+  cycle: number;
   striker: string;
   nonStriker: string;
   bowler: string;
@@ -120,6 +122,7 @@ export interface PredictionRecord {
   matchId: string;
   userId: number;
   innings: number;
+  cycle: number;
   overNumber: number; // 0-indexed
   bucket: PredictionBucket;
   actualRuns: number | null;
