@@ -9,10 +9,13 @@ import type { BallRecord, ChatMessageRecord } from '../shared/types.ts';
 interface ClientMeta {
   ws: WebSocket;
   matchId: string;
+  ready: boolean;
+  queued: Array<{ event: string; payload: unknown }>;
 }
 
 // Room-isolated in-process pub/sub bus (structured so Redis pub/sub can replace broadcast when REDIS_URL is added).
 const rooms = new Map<string, Set<WebSocket>>();
+const clients = new WeakMap<WebSocket, ClientMeta>();
 
 export function getActiveViewerCount(matchId: string): number {
   return rooms.get(matchId)?.size ?? 0;
@@ -29,11 +32,30 @@ export function getTotalActiveViewers(): number {
 export function broadcastToMatch(matchId: string, event: string, payload: unknown): void {
   const room = rooms.get(matchId);
   if (!room || room.size === 0) return;
-  const serialized = JSON.stringify({ event, payload, matchId, timestamp: Date.now() });
   for (const client of room) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(serialized);
-    }
+    const meta = clients.get(client);
+    if (meta) sendEvent(meta, event, payload);
+  }
+}
+
+function sendBall(ws: WebSocket, ball: BallRecord): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'ball', ...ball }));
+  }
+}
+
+function sendEvent(meta: ClientMeta, event: string, payload: unknown): void {
+  if (!meta.ready) {
+    meta.queued.push({ event, payload });
+    return;
+  }
+  if (event === 'ball:new') {
+    const ball = (payload as { ball?: BallRecord }).ball;
+    if (ball) sendBall(meta.ws, ball);
+    return;
+  }
+  if (meta.ws.readyState === WebSocket.OPEN) {
+    meta.ws.send(JSON.stringify({ event, payload, matchId: meta.matchId, timestamp: Date.now() }));
   }
 }
 
@@ -42,6 +64,7 @@ export function mapBallRow(row: typeof balls.$inferSelect): BallRecord {
     id: row.id,
     matchId: row.matchId,
     seq: row.seq,
+    cycle: row.cycle,
     innings: row.innings,
     overNumber: row.overNumber,
     ballInOver: row.ballInOver,
@@ -108,7 +131,8 @@ export function attachWebSocketServer(server: Server): WebSocketServer {
     }
     room.add(ws);
 
-    const meta: ClientMeta = { ws, matchId };
+    const meta: ClientMeta = { ws, matchId, ready: false, queued: [] };
+    clients.set(ws, meta);
 
     broadcastToMatch(meta.matchId, 'presence:update', {
       activeViewers: getActiveViewerCount(meta.matchId),
@@ -161,7 +185,7 @@ export function attachWebSocketServer(server: Server): WebSocketServer {
         db
           .select()
           .from(balls)
-          .where(eq(balls.matchId, matchId))
+          .where(and(eq(balls.matchId, matchId), eq(balls.cycle, matchRow.cycle)))
           .orderBy(asc(balls.seq)),
         db
           .select()
@@ -187,7 +211,6 @@ export function attachWebSocketServer(server: Server): WebSocketServer {
             matchId,
             payload: {
               match: summary,
-              missedBalls,
               sinceSeq,
               chat: recentChatRows.reverse().map(mapChatRow),
               activeViewers: getActiveViewerCount(matchId),
@@ -195,6 +218,19 @@ export function attachWebSocketServer(server: Server): WebSocketServer {
             timestamp: Date.now(),
           }),
         );
+        for (const ball of missedBalls) sendBall(ws, ball);
+
+        const replayThrough = missedBalls.at(-1)?.seq ?? sinceSeq;
+        meta.ready = true;
+        for (const queued of meta.queued) {
+          if (queued.event === 'ball:new') {
+            const ball = (queued.payload as { ball?: BallRecord }).ball;
+            if (ball && ball.seq > replayThrough) sendBall(ws, ball);
+          } else {
+            sendEvent(meta, queued.event, queued.payload);
+          }
+        }
+        meta.queued = [];
       }
     } catch (error) {
       console.error('WebSocket initial sync error:', error);

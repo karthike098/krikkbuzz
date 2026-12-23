@@ -67,7 +67,7 @@ function checkChatRateLimit(userId: number): { allowed: boolean; retryAfterSecon
 const signupSchema = z.object({
   email: z.string().trim().email('Please provide a valid email address.').max(200),
   password: z.string().min(6, 'Password must be at least 6 characters.').max(128),
-  displayName: z.string().trim().min(2, 'Display name must be at least 2 characters.').max(60),
+  name: z.string().trim().min(2, 'Name must be at least 2 characters.').max(60),
 });
 
 const loginSchema = z.object({
@@ -83,11 +83,12 @@ const claimAdminSchema = z.object({
 
 const predictionSchema = z.object({
   bucket: z.enum(['0-5', '6-10', '11+']),
-  overNumber: z.number().int().min(0).optional(),
+  innings: z.number().int().min(1),
+  over: z.number().int().min(0),
 });
 
 const chatSchema = z.object({
-  message: z.string().trim().min(1, 'Message cannot be empty.').max(400, 'Message is too long.'),
+  text: z.string().trim().min(1, 'Message cannot be empty.').max(400, 'Message is too long.'),
 });
 
 const askSchema = z.object({
@@ -109,12 +110,7 @@ const simulateSchema = z.object({
 
 // 1. Health endpoint (no eager DB probe)
 app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'krikbuzz-live',
-    timestamp: new Date().toISOString(),
-    uptimeSeconds: Math.floor(process.uptime()),
-  });
+  res.json({ status: 'ok' });
 });
 
 // 2. Authentication endpoints
@@ -142,7 +138,7 @@ app.post('/api/auth/signup', async (req, res) => {
       .values({
         uid,
         email,
-        displayName: parsed.data.displayName,
+        displayName: parsed.data.name,
         passwordHash,
         role: 'fan',
         points: 0,
@@ -360,7 +356,7 @@ app.get('/api/matches/:id/balls', async (req, res) => {
     await ensureSeeded();
     const matchId = req.params['id'];
     const [matchRow] = await db
-      .select({ id: matches.id, lastSeq: matches.lastSeq })
+      .select({ id: matches.id })
       .from(matches)
       .where(eq(matches.id, matchId))
       .limit(1);
@@ -379,12 +375,7 @@ app.get('/api/matches/:id/balls', async (req, res) => {
       .where(and(eq(balls.matchId, matchId), gt(balls.seq, since)))
       .orderBy(asc(balls.seq));
 
-    res.json({
-      matchId,
-      since,
-      lastSeq: matchRow.lastSeq,
-      balls: rows.map(mapBallRow),
-    });
+    res.json({ balls: rows.map(mapBallRow) });
   } catch (error) {
     console.error('Failed to fetch balls:', error);
     res.status(500).json({ error: 'Unable to load ball-by-ball feed.' });
@@ -438,14 +429,31 @@ app.post('/api/matches/:id/predictions', requireAuth, async (req: AuthRequest, r
       return;
     }
 
+    if (parsed.data.innings !== matchRow.currentInnings) {
+      res.status(409).json({ error: 'Predictions are only open for the current innings.' });
+      return;
+    }
+
     const currentOver = Math.floor(matchRow.legalBalls / 6);
-    const nextOver = currentOver + 1;
+    const [currentOverBall] = await db
+      .select({ id: balls.id })
+      .from(balls)
+      .where(
+        and(
+          eq(balls.matchId, matchId),
+          eq(balls.cycle, matchRow.cycle),
+          eq(balls.innings, matchRow.currentInnings),
+          eq(balls.overNumber, currentOver),
+        ),
+      )
+      .limit(1);
+    const nextOver = currentOverBall ? currentOver + 1 : currentOver;
     if (nextOver >= matchRow.totalOvers) {
       res.status(400).json({ error: 'No upcoming overs left to predict in this innings.' });
       return;
     }
 
-    const targetOver = parsed.data.overNumber ?? nextOver;
+    const targetOver = parsed.data.over;
     if (targetOver < nextOver) {
       res.status(409).json({
         error: `Over ${targetOver + 1} has already started and predictions are locked.`,
@@ -466,6 +474,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (req: AuthRequest, r
         and(
           eq(predictions.matchId, matchId),
           eq(predictions.userId, req.authUser!.id),
+          eq(predictions.cycle, matchRow.cycle),
           eq(predictions.innings, matchRow.currentInnings),
           eq(predictions.overNumber, targetOver),
         ),
@@ -484,6 +493,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (req: AuthRequest, r
       .values({
         matchId,
         userId: req.authUser!.id,
+        cycle: matchRow.cycle,
         innings: matchRow.currentInnings,
         overNumber: targetOver,
         bucket: parsed.data.bucket,
@@ -498,6 +508,10 @@ app.post('/api/matches/:id/predictions', requireAuth, async (req: AuthRequest, r
       },
     });
   } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '23505') {
+      res.status(409).json({ error: 'You have already submitted a prediction for this over.' });
+      return;
+    }
     console.error('Failed to submit prediction:', error);
     res.status(500).json({ error: 'Unable to save prediction.' });
   }
@@ -564,9 +578,9 @@ app.post('/api/matches/:id/chat', requireAuth, async (req: AuthRequest, res) => 
       return;
     }
 
-    const moderation = await moderateChatMessage(parsed.data.message);
+    const moderation = await moderateChatMessage(parsed.data.text);
     if (!moderation.allowed) {
-      res.status(400).json({
+      res.status(422).json({
         error: moderation.reason || 'Message blocked by AI moderation.',
         moderated: true,
       });
@@ -580,7 +594,7 @@ app.post('/api/matches/:id/chat', requireAuth, async (req: AuthRequest, res) => 
         userId: req.authUser!.id,
         userName: req.authUser!.displayName,
         userRole: req.authUser!.role,
-        message: parsed.data.message,
+        message: parsed.data.text,
       })
       .returning();
 
@@ -762,6 +776,17 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, async (_req, res) => {
 
 // Mount Vite in development or static dist in production.
 async function start() {
+  await ensureSeeded();
+  const [demoMatch] = await db
+    .select({ status: matches.status })
+    .from(matches)
+    .where(eq(matches.id, 'demo'))
+    .limit(1);
+  if (demoMatch?.status === 'completed') {
+    await resetMatch('demo', true);
+  } else {
+    await setSimulatorState('demo', true);
+  }
   const server = http.createServer(app);
   attachWebSocketServer(server);
 

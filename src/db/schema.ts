@@ -43,6 +43,7 @@ export const matches = pgTable('matches', {
   firstInningsWickets: integer('first_innings_wickets'),
   firstInningsLegalBalls: integer('first_innings_legal_balls'),
   lastSeq: integer('last_seq').notNull().default(0),
+  cycle: integer('cycle').notNull().default(0),
   striker: text('striker').notNull(),
   nonStriker: text('non_striker').notNull(),
   bowler: text('bowler').notNull(),
@@ -61,6 +62,7 @@ export const balls = pgTable(
       .notNull()
       .references(() => matches.id, { onDelete: 'cascade' }),
     seq: integer('seq').notNull(),
+    cycle: integer('cycle').notNull().default(0),
     innings: integer('innings').notNull(),
     overNumber: integer('over_number').notNull(), // 0-indexed over number
     ballInOver: integer('ball_in_over').notNull(), // 1..6 legal ball position (or current count for extras)
@@ -95,6 +97,7 @@ export const predictions = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
     innings: integer('innings').notNull(),
+    cycle: integer('cycle').notNull().default(0),
     overNumber: integer('over_number').notNull(), // 0-indexed target over
     bucket: text('bucket').notNull(), // '0-5' | '6-10' | '11+'
     actualRuns: integer('actual_runs'),
@@ -106,6 +109,7 @@ export const predictions = pgTable(
     uniqueIndex('predictions_unique_user_over_idx').on(
       table.matchId,
       table.userId,
+      table.cycle,
       table.innings,
       table.overNumber,
     ),

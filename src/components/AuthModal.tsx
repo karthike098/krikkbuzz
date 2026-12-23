@@ -75,7 +75,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
       } else if (mode === 'signup') {
         const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/signup', {
           method: 'POST',
-          body: JSON.stringify({ email, password, displayName }),
+          body: JSON.stringify({ email, password, name: displayName }),
         });
         setSessionToken(res.token);
         onAuthenticated(res.user);

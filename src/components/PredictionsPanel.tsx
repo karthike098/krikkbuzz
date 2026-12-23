@@ -41,7 +41,10 @@ export function PredictionsPanel({
   const noOversLeft = nextOverIndex >= match.totalOvers || match.status === 'completed';
 
   const existingForNext = predictions.find(
-    (p) => p.innings === match.currentInnings && p.overNumber === nextOverIndex,
+    (p) =>
+      p.cycle === match.cycle &&
+      p.innings === match.currentInnings &&
+      p.overNumber === nextOverIndex,
   );
 
   const legalInCurrentOver = match.legalBalls % 6;
@@ -67,7 +70,11 @@ export function PredictionsPanel({
         `/api/matches/${match.id}/predictions`,
         {
           method: 'POST',
-          body: JSON.stringify({ bucket, overNumber: nextOverIndex }),
+          body: JSON.stringify({
+            bucket,
+            innings: match.currentInnings,
+            over: nextOverIndex,
+          }),
         },
         { requireToken: true },
       );
